@@ -4,7 +4,7 @@ import { toast } from "react-toastify";
 
 export const AuthContext = createContext();
 
-const baseUrl = VITE_API_URL;
+const baseUrl = import.meta.env.VITE_API_URL;
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(() => {
