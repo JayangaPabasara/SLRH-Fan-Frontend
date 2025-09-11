@@ -36,6 +36,7 @@ const LiveStream = () => {
   const socketRef = useRef(null);
   const popoutWindowRef = useRef(null);
   const popoutHandlersRef = useRef(null);
+  const reconnectTimeoutRef = useRef(null);
 
   const clearHighlight = useCallback((entryId) => {
     setTimeout(() => {
@@ -164,11 +165,13 @@ const LiveStream = () => {
     if (!stream) return;
 
     const raceId = stream.raceId || stream._id;
+    console.log("Setting up socket connection for race:", raceId);
 
     const fetchLeaderboard = async () => {
       setLoadingLeaderboard(true);
       try {
         const res = await api.get(`/leaderboard/public/${raceId}`);
+        console.log("Initial leaderboard fetch:", res.data.data);
         setLeaderboard(res.data.data || []);
       } catch (err) {
         console.error("Error fetching leaderboard:", err);
@@ -179,6 +182,11 @@ const LiveStream = () => {
     };
 
     fetchLeaderboard();
+
+    // Clear any existing reconnect timeout
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+    }
 
     // connect to socket server
     socketRef.current = socketIOClient(socketBaseUrl, {
@@ -192,14 +200,19 @@ const LiveStream = () => {
     });
 
     socketRef.current.on("connect", () => {
+      console.log("Socket connected:", socketRef.current.id);
       setConnectionStatus("Connected");
-      // join the race room
-      try {
-        socketRef.current.emit("joinRace", String(raceId));
-      } catch {
-        // fallback if server uses different event name
-        socketRef.current.emit("join", String(raceId));
-      }
+      
+      // join the race room with consistent string format
+      const raceRoomId = String(raceId);
+      console.log("Joining race room:", raceRoomId);
+      socketRef.current.emit("joinRace", raceRoomId);
+      
+      // Request current leaderboard after joining
+      setTimeout(() => {
+        console.log("Requesting leaderboard refresh after connection");
+        fetchLeaderboard();
+      }, 1000);
     });
 
     socketRef.current.on("connect_error", (err) => {
@@ -207,16 +220,33 @@ const LiveStream = () => {
       setConnectionStatus("Connection Error");
     });
 
+    // Handle full leaderboard updates
     socketRef.current.on("leaderboardFull", (data) => {
+      console.log("Received leaderboardFull event:", data);
       if (Array.isArray(data)) {
-        setLeaderboard(
-          data.slice().sort((a, b) => (a.position || 999) - (b.position || 999))
-        );
+        const sortedData = data.slice().sort((a, b) => (a.position || 999) - (b.position || 999));
+        setLeaderboard(sortedData);
+        
+        // Update popout window
+        if (
+          popoutHandlersRef.current &&
+          popoutWindowRef.current &&
+          !popoutWindowRef.current.closed
+        ) {
+          try {
+            popoutHandlersRef.current.updateLeaderboard?.(sortedData);
+          } catch (err) {}
+        }
       }
     });
 
+    // Handle individual entry updates
     socketRef.current.on("leaderboardUpdated", (entry) => {
-      if (!entry) return;
+      console.log("Received leaderboardUpdated event:", entry);
+      if (!entry || !entry._id) {
+        console.warn("Invalid entry received:", entry);
+        return;
+      }
 
       setUpdatedEntries((prev) => {
         const next = new Set(prev);
@@ -240,8 +270,13 @@ const LiveStream = () => {
       setLeaderboard((prev) => {
         const idx = prev.findIndex((p) => String(p._id) === String(entry._id));
         let next = [...prev];
-        if (idx === -1) next.push(entry);
-        else next[idx] = { ...next[idx], ...entry };
+        if (idx === -1) {
+          console.log("Adding new entry to leaderboard:", entry);
+          next.push(entry);
+        } else {
+          console.log("Updating existing entry in leaderboard:", entry);
+          next[idx] = { ...next[idx], ...entry };
+        }
         return next
           .slice()
           .sort((a, b) => (a.position || 999) - (b.position || 999));
@@ -251,20 +286,57 @@ const LiveStream = () => {
     socketRef.current.on("disconnect", (reason) => {
       console.log("Socket disconnected:", reason);
       setConnectionStatus("Disconnected");
+      
+      // Set up automatic reconnection
+      reconnectTimeoutRef.current = setTimeout(() => {
+        if (socketRef.current && !socketRef.current.connected) {
+          console.log("Attempting manual reconnection...");
+          socketRef.current.connect();
+        }
+      }, 3000);
     });
 
-    socketRef.current.on("reconnect", () => {
+    socketRef.current.on("reconnect", (attemptNumber) => {
+      console.log("Socket reconnected after", attemptNumber, "attempts");
       setConnectionStatus("Connected");
+      
+      // Rejoin the race room
+      const raceRoomId = String(raceId);
+      console.log("Rejoining race room after reconnect:", raceRoomId);
+      socketRef.current.emit("joinRace", raceRoomId);
+      
+      // Refresh leaderboard data
+      fetchLeaderboard();
+    });
+
+    socketRef.current.on("error", (error) => {
+      console.error("Socket error:", error);
+      setConnectionStatus("Error");
+    });
+
+    // Test socket connection
+    socketRef.current.on("connect", () => {
+      // Send a test event to verify connection
+      console.log("Testing socket connection...");
+      socketRef.current.emit("test", { message: "Connection test" });
     });
 
     // cleanup on unmount or stream change
     return () => {
+      console.log("Cleaning up socket connection");
+      
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current);
+      }
+      
       try {
-        if (socketRef.current) {
+        if (socketRef.current && socketRef.current.connected) {
           socketRef.current.emit("leaveRace", String(raceId));
           socketRef.current.disconnect();
         }
-      } catch {}
+      } catch (err) {
+        console.error("Error during socket cleanup:", err);
+      }
       socketRef.current = null;
     };
   }, [stream, socketBaseUrl, clearHighlight]);
@@ -277,10 +349,8 @@ const LiveStream = () => {
           popoutWindowRef.current.close();
         } catch {}
       }
-      if (socketRef.current) {
-        try {
-          socketRef.current.disconnect();
-        } catch {}
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current);
       }
     };
   }, []);
@@ -320,8 +390,11 @@ const LiveStream = () => {
               }`}
             />
             <span className="text-gray-300 font-roboto">
-              {connectionStatus}
+              {connectionStatus} {socketRef.current?.id ? `(${socketRef.current.id})` : ''}
             </span>
+          </div>
+          <div className="text-xs text-gray-500 mt-1">
+            Race ID: {raceId} | Leaderboard entries: {leaderboard.length}
           </div>
         </div>
 
@@ -450,7 +523,7 @@ const LiveStream = () => {
                 <Trophy className="w-6 h-6 text-yellow-500" />
                 Live Leaderboard
               </h3>
-              <div className="hidden items-center gap-2 text-sm text-gray-400">
+              <div className="flex items-center gap-2 text-sm text-gray-400">
                 <Zap className="w-4 h-4" />
                 <span>Race: {raceId}</span>
               </div>
